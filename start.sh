@@ -31,6 +31,24 @@ venv/bin/python -c "import flask, PIL, fitz" 2>/dev/null || {
     echo "[OK] Dependencies installed."
 }
 
+# Check / install gifsicle (needed for animated GIF compression)
+if ! command -v gifsicle &>/dev/null; then
+    echo "[..] gifsicle not found — attempting to install..."
+    if command -v brew &>/dev/null; then
+        brew install gifsicle --quiet && echo "[OK] gifsicle installed via Homebrew."
+    elif command -v apt-get &>/dev/null; then
+        sudo apt-get install -y gifsicle -qq && echo "[OK] gifsicle installed via apt."
+    elif command -v dnf &>/dev/null; then
+        sudo dnf install -y gifsicle -q && echo "[OK] gifsicle installed via dnf."
+    else
+        echo "[WARN] Could not install gifsicle automatically."
+        echo "       Animated GIF compression will fall back to PIL (less effective)."
+        echo "       Install manually: https://www.lcdf.org/gifsicle/"
+    fi
+else
+    echo "[OK] gifsicle $(gifsicle --version 2>&1 | head -1)"
+fi
+
 echo ""
 echo " Opening FileKit at http://localhost:5000"
 echo " Press Ctrl+C to stop the server."

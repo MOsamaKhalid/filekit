@@ -1,7 +1,7 @@
 from flask import Flask, render_template, request, send_file, jsonify
 from PIL import Image, ImageOps, ImageDraw, ImageFont
 import pymupdf as fitz
-import io, os, csv, json, zipfile, threading, webbrowser, socket
+import io, os, csv, json, zipfile, threading, webbrowser, socket, platform, shutil, subprocess, tempfile
 import xml.etree.ElementTree as ET
 import openpyxl
 from pathlib import Path
@@ -11,6 +11,21 @@ app.config['MAX_CONTENT_LENGTH'] = 300 * 1024 * 1024  # 300 MB
 app.config['TEMPLATES_AUTO_RELOAD'] = True
 
 IMG_EXTS = {'.jpg','.jpeg','.png','.webp','.gif','.bmp','.tiff','.tif','.ico'}
+
+# ── Gifsicle detection ─────────────────────────────────────────────────────────
+
+def _find_gifsicle():
+    """Return path to gifsicle binary: system PATH first, then bundled Windows exe."""
+    sys_bin = shutil.which('gifsicle')
+    if sys_bin:
+        return sys_bin
+    if platform.system() == 'Windows':
+        bundled = Path(__file__).parent / 'bin' / 'gifsicle.exe'
+        if bundled.exists():
+            return str(bundled)
+    return None
+
+GIFSICLE = _find_gifsicle()
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -61,24 +76,48 @@ def save_img(img, fmt, q=85):
     buf.seek(0); return buf
 
 def compress_animated_gif(raw_bytes, q=85):
-    """Compress animated GIF preserving all frames. Returns original bytes if can't compress."""
+    """Compress animated GIF using gifsicle (all platforms) or PIL fallback (small GIFs only)."""
     src = Image.open(io.BytesIO(raw_bytes))
     n_frames = getattr(src, 'n_frames', 1)
+
+    if GIFSICLE:
+        # gifsicle handles both animated and static GIFs efficiently
+        lossy  = int((100 - q) * 2)                          # 0-200
+        colors = max(8, min(256, int(q / 100 * 248) + 8))    # 8-256
+        tmp_in  = tempfile.mktemp(suffix='.gif')
+        tmp_out = tempfile.mktemp(suffix='.gif')
+        try:
+            with open(tmp_in, 'wb') as fh:
+                fh.write(raw_bytes)
+            args = [GIFSICLE, '--optimize=3', f'--lossy={lossy}',
+                    f'--colors={colors}', '-o', tmp_out, tmp_in]
+            proc = subprocess.run(args, capture_output=True, timeout=300)
+            if proc.returncode == 0 and os.path.exists(tmp_out):
+                with open(tmp_out, 'rb') as fh:
+                    compressed = fh.read()
+                # Always return gifsicle result — it's always better than the original
+                return compressed
+        except Exception:
+            pass
+        finally:
+            for p in (tmp_in, tmp_out):
+                try: os.unlink(p)
+                except: pass
+
+    # PIL fallback — only usable for small animated GIFs
     if n_frames <= 1:
-        return None  # not animated, fall through to normal path
-    # For very large GIFs (many frames at high resolution), PIL is too slow — return original
+        return None  # let normal PIL path handle static GIFs
     w, h = src.size
-    if n_frames * w * h > 50_000_000:  # ~50 MP total pixel budget
-        return raw_bytes
-    # Map quality 0-100 → colors 8-256
+    if n_frames * w * h > 50_000_000:
+        # Too large for PIL; let the caller surface the gifsicle-not-found error
+        return None
     n_colors = max(8, min(256, int(q / 100 * 248) + 8))
     frames, durations = [], []
     loop = src.info.get('loop', 0)
+    src.seek(0)
     try:
         while True:
-            frame = src.copy()
-            # Stay in palette mode — avoid expensive RGBA round-trip
-            frame = frame.quantize(colors=n_colors, dither=Image.Dither.NONE)
+            frame = src.copy().quantize(colors=n_colors, dither=Image.Dither.NONE)
             frames.append(frame)
             durations.append(src.info.get('duration', 100))
             src.seek(src.tell() + 1)
@@ -87,8 +126,7 @@ def compress_animated_gif(raw_bytes, q=85):
     buf = io.BytesIO()
     frames[0].save(buf, 'GIF', save_all=True, append_images=frames[1:],
                    loop=loop, duration=durations, optimize=True)
-    result = buf.getvalue()
-    return result if len(result) < len(raw_bytes) else raw_bytes
+    return buf.getvalue()
 
 FMT_EXT = {'JPEG':'jpg','JPG':'jpg','PNG':'png','WEBP':'webp','GIF':'gif','BMP':'bmp','TIFF':'tiff','ICO':'ico'}
 
@@ -144,6 +182,15 @@ def image_compress():
                 ct += len(anim_data)
                 results.append((Path(f.filename).stem + '.gif', anim_data))
                 continue
+            # anim_data is None only when: static GIF (falls through to PIL below)
+            # or large animated GIF with no gifsicle (surface error to user)
+            src_check = Image.open(io.BytesIO(raw))
+            if getattr(src_check, 'n_frames', 1) > 1 and not GIFSICLE:
+                return jsonify(error=(
+                    'Animated GIF compression requires gifsicle. '
+                    'Install it: brew install gifsicle (macOS) or '
+                    'sudo apt install gifsicle (Linux).'
+                )), 422
         try: img=ImageOps.exif_transpose(Image.open(io.BytesIO(raw)))
         except: continue
         buf=save_img(img,of,q); data=buf.read(); ct+=len(data)

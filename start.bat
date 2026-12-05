@@ -48,6 +48,15 @@ if errorlevel 1 (
     echo [OK] Dependencies ready.
 )
 
+:: Check bundled gifsicle (needed for animated GIF compression)
+if exist "bin\gifsicle.exe" (
+    echo [OK] gifsicle ready ^(animated GIF compression enabled^).
+) else (
+    echo [WARN] bin\gifsicle.exe not found — animated GIF compression unavailable.
+    echo        Download it from https://eternallybored.org/misc/gifsicle/ and place
+    echo        gifsicle.exe in the bin\ folder next to this file.
+)
+
 echo.
 echo  Opening FileKit at http://localhost:5000
 echo  Press Ctrl+C to stop the server.
