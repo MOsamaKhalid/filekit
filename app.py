@@ -107,7 +107,8 @@ def image_compress():
         try: img=ImageOps.exif_transpose(Image.open(io.BytesIO(raw)))
         except: continue
         e=fext(f.filename)
-        of = fmt if fmt!='auto' else ('JPEG' if e in('.jpg','.jpeg') else 'PNG' if e=='.png' else 'WEBP' if e=='.webp' else 'JPEG')
+        fmt_map = {'.jpg':'JPEG','.jpeg':'JPEG','.png':'PNG','.webp':'WEBP','.gif':'GIF','.bmp':'BMP','.tiff':'TIFF','.tif':'TIFF','.ico':'ICO'}
+        of = fmt if fmt!='auto' else fmt_map.get(e, 'JPEG')
         buf=save_img(img,of,q); data=buf.read(); ct+=len(data)
         results.append((Path(f.filename).stem+'.'+FMT_EXT.get(of.upper(),'jpg'), data))
     if not results: return jsonify(error='No valid images'),400
