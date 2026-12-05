@@ -435,65 +435,66 @@ def image_passport():
     except Exception:
         return jsonify(error='Cannot open image'), 400
 
-    # AI background removal
-    try:
-        from rembg import remove as rembg_remove, new_session as rembg_session
-        session = rembg_session('u2net')
-        img_rgba = rembg_remove(img_orig.convert('RGBA'), session=session)
-    except Exception:
-        img_rgba = img_orig.convert('RGBA')
-
-    # Crop to subject bounding box
-    alpha = img_rgba.split()[3]
-    bbox = alpha.getbbox()
-    if bbox:
-        img_rgba = img_rgba.crop(bbox)
-
-    # Face detection: find face to produce a tight head-and-shoulders crop
     import cv2, numpy as np
-    img_rgb_arr = np.array(img_rgba.convert('RGB'))
+    from PIL import ImageFilter
+
+    # ── Step 1: face detection on original (before rembg) ──────────────────────
+    img_rgb_arr = np.array(img_orig.convert('RGB'))
     gray = cv2.cvtColor(img_rgb_arr, cv2.COLOR_RGB2GRAY)
     cascade_path = cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
     face_cascade = cv2.CascadeClassifier(cascade_path)
-    # Try multiple scale factors to catch faces at various sizes
     faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(30, 30))
     if len(faces) == 0:
         faces = face_cascade.detectMultiScale(gray, scaleFactor=1.05, minNeighbors=3, minSize=(20, 20))
 
-    ih_full, iw_full = img_rgb_arr.shape[:2]
+    ih_orig, iw_orig = img_rgb_arr.shape[:2]
 
     if len(faces) > 0:
-        # Pick the largest detected face
         fx, fy, fw, fh = max(faces, key=lambda r: r[2] * r[3])
         face_cx = fx + fw // 2
-
-        # Passport crop: head top = fy - 20% of face height above, bottom = fy + 2.8*fh (shoulders)
-        top    = max(0, fy - int(fh * 0.20))
-        bottom = min(ih_full, fy + int(fh * 2.8))
-        # Width: symmetric around face center, wide enough for shoulders (~2× face width)
-        half_w = max(fw, int(fw * 1.5))
+        # Crop: a little above head, shoulders below; symmetric width around face center
+        top    = max(0, fy - int(fh * 0.25))
+        bottom = min(ih_orig, fy + int(fh * 3.0))
+        half_w = max(fw, int(fw * 1.6))
         left   = max(0, face_cx - half_w)
-        right  = min(iw_full, face_cx + half_w)
-        img_rgba = img_rgba.crop((left, top, right, bottom))
-    # else: no face found — use full subject bounding box as-is
+        right  = min(iw_orig, face_cx + half_w)
+        img_to_process = img_orig.crop((left, top, right, bottom))
+    else:
+        img_to_process = img_orig   # no face found — process whole image
 
-    # Scale to fill the full frame height; crop any horizontal overflow.
-    # This guarantees no empty strip at the bottom.
+    # ── Step 2: rembg on the face-cropped region (better quality, no blur) ─────
+    try:
+        from rembg import remove as rembg_remove, new_session as rembg_session
+        session = rembg_session('u2net')
+        img_rgba = rembg_remove(img_to_process.convert('RGBA'), session=session)
+    except Exception:
+        img_rgba = img_to_process.convert('RGBA')
+
+    # ── Step 3: soften alpha edges for a natural, non-edited look ──────────────
+    r_ch, g_ch, b_ch, a_ch = img_rgba.split()
+    a_soft = a_ch.filter(ImageFilter.GaussianBlur(radius=1))
+    img_rgba = Image.merge('RGBA', (r_ch, g_ch, b_ch, a_soft))
+
+    # Trim transparent border
+    bbox = a_soft.getbbox()
+    if bbox:
+        img_rgba = img_rgba.crop(bbox)
+
+    # ── Step 4: scale with ~7% top margin so background shows above head ───────
+    # Subject fills from y_top to ~97% of H; 7% headspace at top, ~3% at bottom
     iw, ih = img_rgba.size
-    scale = H / ih
+    top_margin = int(H * 0.07)
+    available_h = H - top_margin - int(H * 0.03)   # 90% of H for subject
+    scale = available_h / ih
+    if int(iw * scale) > W:                         # too wide — fit width instead
+        scale = W / iw
     target_w = int(iw * scale)
-    target_h = H
+    target_h = int(ih * scale)
     img_resized = img_rgba.resize((target_w, target_h), Image.LANCZOS)
-
-    # Center-crop width if subject overflows the frame
-    if target_w > W:
-        crop_x = (target_w - W) // 2
-        img_resized = img_resized.crop((crop_x, 0, crop_x + W, target_h))
-        target_w = W
 
     canvas = Image.new('RGBA', (W, H), bg_rgb + (255,))
     x = (W - target_w) // 2
-    canvas.paste(img_resized, (x, 0), img_resized)
+    canvas.paste(img_resized, (x, top_margin), img_resized)
 
     out = canvas.convert('RGB')
     buf = io.BytesIO()
