@@ -396,7 +396,7 @@ def image_watermark():
 
 @app.route('/api/image/passport', methods=['POST'])
 def image_passport():
-    f = request.files.get('files')
+    f = request.files.get('file') or request.files.get('files')
     if not f:
         return jsonify(error='No file uploaded'), 400
 
@@ -406,16 +406,29 @@ def image_passport():
 
     # Dimensions in pixels at 300 dpi
     SIZES = {
-        'intl': (413, 531),   # 35×45 mm  — international / EU / UK
-        'us':   (600, 600),   # 2×2 inch  — USA / Canada
-        'in':   (354, 472),   # 30×40 mm  — India
+        'intl':   (413, 531),   # 35×45 mm  — international / EU / UK
+        'pk':     (413, 531),   # 35×45 mm  — Pakistan (NADRA standard)
+        'us':     (600, 600),   # 2×2 inch  — USA / Canada
+        'in':     (354, 472),   # 30×40 mm  — India
+        'custom': None,         # user-specified
     }
     BG = {
         'white': (255, 255, 255),
         'blue':  (176, 204, 232),   # standard passport light-blue
     }
 
-    W, H   = SIZES.get(size_choice, SIZES['intl'])
+    if size_choice == 'custom':
+        try:
+            cw_mm = float(request.form.get('custom_w', 35))
+            ch_mm = float(request.form.get('custom_h', 45))
+            if cw_mm <= 0 or ch_mm <= 0:
+                raise ValueError
+            W = int(round(cw_mm * 300 / 25.4))
+            H = int(round(ch_mm * 300 / 25.4))
+        except (ValueError, TypeError):
+            return jsonify(error='Invalid custom dimensions'), 400
+    else:
+        W, H = SIZES.get(size_choice, SIZES['intl'])
     bg_rgb = BG.get(bg_choice, (255, 255, 255))
 
     try:

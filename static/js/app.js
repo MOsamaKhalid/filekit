@@ -117,10 +117,14 @@ const TOOLS = [
     settings:[
       {t:'note',   text:'📸 For best results: face the camera straight on, keep a neutral expression, eyes open & clearly visible, with a plain background.'},
       {t:'select', id:'size', label:'Standard size', opts:[
-        {v:'intl', l:'35×45 mm — International / EU / UK'},
-        {v:'us',   l:'2×2 inch — USA / Canada'},
-        {v:'in',   l:'30×40 mm — India'},
+        {v:'intl',   l:'35×45 mm — International / EU / UK'},
+        {v:'pk',     l:'35×45 mm — Pakistan (NADRA)'},
+        {v:'us',     l:'2×2 inch — USA / Canada'},
+        {v:'in',     l:'30×40 mm — India'},
+        {v:'custom', l:'Custom size…'},
       ]},
+      {t:'number', id:'custom_w', label:'Width (mm)',  val:35, min:5, max:500, dep:{id:'size', v:'custom'}},
+      {t:'number', id:'custom_h', label:'Height (mm)', val:45, min:5, max:500, dep:{id:'size', v:'custom'}},
       {t:'radio',  id:'bg',  label:'Background', opts:[{v:'white',l:'White'},{v:'blue',l:'Blue'}], val:'white'},
       {t:'radio',  id:'fit', label:'Fill mode',  opts:[{v:'fill',l:'Crop to fill (recommended)'},{v:'fit',l:'Fit with border'}], val:'fill'},
     ]},
