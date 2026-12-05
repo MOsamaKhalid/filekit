@@ -443,15 +443,43 @@ def image_passport():
     except Exception:
         img_rgba = img_orig.convert('RGBA')
 
-    # Crop to the tight bounding box of the subject so full-body shots scale up
+    # Crop to subject bounding box
     alpha = img_rgba.split()[3]
     bbox = alpha.getbbox()
     if bbox:
         img_rgba = img_rgba.crop(bbox)
 
-    # Scale subject to fill 95% of passport frame, preserving aspect ratio
+    # Face detection: find face to produce a tight head-and-shoulders crop
+    import cv2, numpy as np
+    img_rgb_arr = np.array(img_rgba.convert('RGB'))
+    gray = cv2.cvtColor(img_rgb_arr, cv2.COLOR_RGB2GRAY)
+    cascade_path = cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
+    face_cascade = cv2.CascadeClassifier(cascade_path)
+    # Try multiple scale factors to catch faces at various sizes
+    faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(30, 30))
+    if len(faces) == 0:
+        faces = face_cascade.detectMultiScale(gray, scaleFactor=1.05, minNeighbors=3, minSize=(20, 20))
+
+    ih_full, iw_full = img_rgb_arr.shape[:2]
+
+    if len(faces) > 0:
+        # Pick the largest detected face
+        fx, fy, fw, fh = max(faces, key=lambda r: r[2] * r[3])
+        face_cx = fx + fw // 2
+
+        # Passport crop: head top = fy - 20% of face height above, bottom = fy + 2.8*fh (shoulders)
+        top    = max(0, fy - int(fh * 0.20))
+        bottom = min(ih_full, fy + int(fh * 2.8))
+        # Width: symmetric around face center, wide enough for shoulders (~2× face width)
+        half_w = max(fw, int(fw * 1.5))
+        left   = max(0, face_cx - half_w)
+        right  = min(iw_full, face_cx + half_w)
+        img_rgba = img_rgba.crop((left, top, right, bottom))
+    # else: no face found — use full subject bounding box as-is
+
+    # Scale to fill 96% of passport frame
     iw, ih = img_rgba.size
-    scale = min(W * 0.95 / iw, H * 0.95 / ih)
+    scale = min(W * 0.96 / iw, H * 0.96 / ih)
     target_w = int(iw * scale)
     target_h = int(ih * scale)
     img_resized = img_rgba.resize((target_w, target_h), Image.LANCZOS)
