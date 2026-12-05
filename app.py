@@ -474,27 +474,20 @@ def image_passport():
     r_ch, g_ch, b_ch, a_ch = img_rgba.split()
     a_soft = a_ch.filter(ImageFilter.GaussianBlur(radius=1))
     img_rgba = Image.merge('RGBA', (r_ch, g_ch, b_ch, a_soft))
+    # NOTE: do NOT alpha.getbbox()-crop here — the face crop is already centered
+    # on the face; cropping to bbox shifts the subject off-center.
 
-    # Trim transparent border
-    bbox = a_soft.getbbox()
-    if bbox:
-        img_rgba = img_rgba.crop(bbox)
-
-    # ── Step 4: scale with ~7% top margin so background shows above head ───────
-    # Subject fills from y_top to ~97% of H; 7% headspace at top, ~3% at bottom
-    iw, ih = img_rgba.size
+    # ── Step 4: scale to fill width; height overflow is clipped at bottom ──────
+    # Filling width eliminates side gaps. 7% top margin keeps natural headspace.
     top_margin = int(H * 0.07)
-    available_h = H - top_margin - int(H * 0.03)   # 90% of H for subject
-    scale = available_h / ih
-    if int(iw * scale) > W:                         # too wide — fit width instead
-        scale = W / iw
-    target_w = int(iw * scale)
+    iw, ih = img_rgba.size
+    scale = W / iw                                  # always fill the full width
+    target_w = W
     target_h = int(ih * scale)
     img_resized = img_rgba.resize((target_w, target_h), Image.LANCZOS)
 
     canvas = Image.new('RGBA', (W, H), bg_rgb + (255,))
-    x = (W - target_w) // 2
-    canvas.paste(img_resized, (x, top_margin), img_resized)
+    canvas.paste(img_resized, (0, top_margin), img_resized)
 
     out = canvas.convert('RGB')
     buf = io.BytesIO()
