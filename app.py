@@ -8,6 +8,7 @@ from pathlib import Path
 
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 300 * 1024 * 1024  # 300 MB
+app.config['TEMPLATES_AUTO_RELOAD'] = True
 
 IMG_EXTS = {'.jpg','.jpeg','.png','.webp','.gif','.bmp','.tiff','.tif','.ico'}
 
