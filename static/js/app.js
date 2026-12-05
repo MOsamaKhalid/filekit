@@ -126,7 +126,6 @@ const TOOLS = [
       {t:'number', id:'custom_w', label:'Width (mm)',  val:35, min:5, max:500, dep:{id:'size', v:'custom'}},
       {t:'number', id:'custom_h', label:'Height (mm)', val:45, min:5, max:500, dep:{id:'size', v:'custom'}},
       {t:'radio',  id:'bg',  label:'Background', opts:[{v:'white',l:'White'},{v:'blue',l:'Blue'}], val:'white'},
-      {t:'radio',  id:'fit', label:'Fill mode',  opts:[{v:'fill',l:'Crop to fill (recommended)'},{v:'fit',l:'Fit with border'}], val:'fill'},
     ]},
 
   // ─ PDF ─

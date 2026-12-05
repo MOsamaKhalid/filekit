@@ -402,7 +402,6 @@ def image_passport():
 
     bg_choice   = request.form.get('bg', 'white')
     size_choice = request.form.get('size', 'intl')
-    fit_mode    = request.form.get('fit', 'fill')   # 'fill' = crop to fill, 'fit' = letterbox
 
     # Dimensions in pixels at 300 dpi
     SIZES = {
@@ -410,11 +409,11 @@ def image_passport():
         'pk':     (413, 531),   # 35×45 mm  — Pakistan (NADRA standard)
         'us':     (600, 600),   # 2×2 inch  — USA / Canada
         'in':     (354, 472),   # 30×40 mm  — India
-        'custom': None,         # user-specified
+        'custom': None,
     }
     BG = {
         'white': (255, 255, 255),
-        'blue':  (176, 204, 232),   # standard passport light-blue
+        'blue':  (168, 198, 225),   # standard passport light-blue
     }
 
     if size_choice == 'custom':
@@ -438,26 +437,21 @@ def image_passport():
 
     iw, ih = img.size
 
-    if fit_mode == 'fill':
-        # Scale to fill the frame, then center-crop any overflow
-        scale  = max(W / iw, H / ih)
-        nw, nh = int(iw * scale), int(ih * scale)
-        img    = img.resize((nw, nh), Image.LANCZOS)
-        # Crop: for portraits bias slightly upward (face is in upper half)
-        x  = (nw - W) // 2
-        y  = max(0, int((nh - H) * 0.35))   # 35% from top keeps face centered
-        img = img.crop((x, y, x + W, y + H))
-        canvas = img
-    else:
-        # Fit inside frame with margin, fill remainder with background color
-        margin = 0.06   # 6% margin each side
-        iW = int(W * (1 - 2 * margin))
-        iH = int(H * (1 - 2 * margin))
-        scale  = min(iW / iw, iH / ih)
-        nw, nh = int(iw * scale), int(ih * scale)
-        img    = img.resize((nw, nh), Image.LANCZOS)
-        canvas = Image.new('RGB', (W, H), bg_rgb)
-        canvas.paste(img, ((W - nw) // 2, (H - nh) // 2))
+    # Always paint background first so chosen color is always visible.
+    # Scale photo to fill 92% of frame height, centered.
+    # A 4% border on each side keeps the face framed and the bg clearly visible.
+    target_h = int(H * 0.92)
+    target_w = int(iw * target_h / ih)
+    if target_w > int(W * 0.92):          # wide photo: constrain by width instead
+        target_w = int(W * 0.92)
+        target_h = int(ih * target_w / iw)
+
+    img_resized = img.resize((target_w, target_h), Image.LANCZOS)
+    canvas = Image.new('RGB', (W, H), bg_rgb)
+    # Center horizontally; bias upward slightly (face is in upper portion of portrait)
+    x = (W - target_w) // 2
+    y = max(0, int((H - target_h) * 0.40))
+    canvas.paste(img_resized, (x, y))
 
     buf = io.BytesIO()
     canvas.save(buf, 'JPEG', quality=95, dpi=(300, 300))
