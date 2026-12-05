@@ -403,17 +403,16 @@ def image_passport():
     bg_choice   = request.form.get('bg', 'white')
     size_choice = request.form.get('size', 'intl')
 
-    # Dimensions in pixels at 300 dpi
     SIZES = {
-        'intl':   (413, 531),   # 35×45 mm  — international / EU / UK
-        'pk':     (413, 531),   # 35×45 mm  — Pakistan (NADRA standard)
-        'us':     (600, 600),   # 2×2 inch  — USA / Canada
-        'in':     (354, 472),   # 30×40 mm  — India
+        'intl':   (413, 531),
+        'pk':     (413, 531),
+        'us':     (600, 600),
+        'in':     (354, 472),
         'custom': None,
     }
     BG = {
         'white': (255, 255, 255),
-        'blue':  (168, 198, 225),   # standard passport light-blue
+        'blue':  (168, 198, 225),
     }
 
     if size_choice == 'custom':
@@ -431,30 +430,37 @@ def image_passport():
     bg_rgb = BG.get(bg_choice, (255, 255, 255))
 
     try:
-        img = ImageOps.exif_transpose(Image.open(io.BytesIO(f.read()))).convert('RGB')
+        raw = f.read()
+        img_orig = ImageOps.exif_transpose(Image.open(io.BytesIO(raw)))
     except Exception:
         return jsonify(error='Cannot open image'), 400
 
-    iw, ih = img.size
+    # AI background removal — replace original background with solid color
+    try:
+        from rembg import remove as rembg_remove, new_session as rembg_session
+        session = rembg_session('u2net')
+        img_rgba = rembg_remove(img_orig.convert('RGBA'), session=session)
+    except Exception as e:
+        # Fallback: no background removal, just letterbox on solid color
+        img_rgba = img_orig.convert('RGBA')
 
-    # Always paint background first so chosen color is always visible.
-    # Scale photo to fill 92% of frame height, centered.
-    # A 4% border on each side keeps the face framed and the bg clearly visible.
+    # Paste the subject onto a solid-color canvas at 300 DPI passport size
+    canvas = Image.new('RGBA', (W, H), bg_rgb + (255,))
+    iw, ih = img_rgba.size
+    # Scale subject to fill 92% of frame height (or width if landscape)
     target_h = int(H * 0.92)
     target_w = int(iw * target_h / ih)
-    if target_w > int(W * 0.92):          # wide photo: constrain by width instead
+    if target_w > int(W * 0.92):
         target_w = int(W * 0.92)
         target_h = int(ih * target_w / iw)
-
-    img_resized = img.resize((target_w, target_h), Image.LANCZOS)
-    canvas = Image.new('RGB', (W, H), bg_rgb)
-    # Center horizontally; bias upward slightly (face is in upper portion of portrait)
+    img_resized = img_rgba.resize((target_w, target_h), Image.LANCZOS)
     x = (W - target_w) // 2
-    y = max(0, int((H - target_h) * 0.40))
-    canvas.paste(img_resized, (x, y))
+    y = max(0, int((H - target_h) * 0.35))  # slight upward bias for face
+    canvas.paste(img_resized, (x, y), img_resized)
 
+    out = canvas.convert('RGB')
     buf = io.BytesIO()
-    canvas.save(buf, 'JPEG', quality=95, dpi=(300, 300))
+    out.save(buf, 'JPEG', quality=95, dpi=(300, 300))
     buf.seek(0)
     return send_file(buf, download_name=Path(f.filename).stem + '_passport.jpg', as_attachment=True)
 
