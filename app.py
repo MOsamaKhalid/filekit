@@ -60,27 +60,35 @@ def save_img(img, fmt, q=85):
     else: img.save(buf,fmt)
     buf.seek(0); return buf
 
-def save_animated_gif(raw_bytes, q=85):
-    """Re-save an animated GIF preserving all frames."""
+def compress_animated_gif(raw_bytes, q=85):
+    """Compress animated GIF preserving all frames. Returns original bytes if can't compress."""
     src = Image.open(io.BytesIO(raw_bytes))
-    frames = []
-    durations = []
+    n_frames = getattr(src, 'n_frames', 1)
+    if n_frames <= 1:
+        return None  # not animated, fall through to normal path
+    # For very large GIFs (many frames at high resolution), PIL is too slow — return original
+    w, h = src.size
+    if n_frames * w * h > 50_000_000:  # ~50 MP total pixel budget
+        return raw_bytes
+    # Map quality 0-100 → colors 8-256
+    n_colors = max(8, min(256, int(q / 100 * 248) + 8))
+    frames, durations = [], []
+    loop = src.info.get('loop', 0)
     try:
         while True:
-            frame = src.copy().convert('RGBA')
+            frame = src.copy()
+            # Stay in palette mode — avoid expensive RGBA round-trip
+            frame = frame.quantize(colors=n_colors, dither=Image.Dither.NONE)
             frames.append(frame)
             durations.append(src.info.get('duration', 100))
             src.seek(src.tell() + 1)
     except EOFError:
         pass
-    if len(frames) <= 1:
-        return None  # not animated, fall through to normal path
     buf = io.BytesIO()
-    p_frames = [f.convert('P', palette=Image.ADAPTIVE, dither=Image.Dither.NONE) for f in frames]
-    p_frames[0].save(buf, 'GIF', save_all=True, append_images=p_frames[1:],
-                     loop=src.info.get('loop', 0), duration=durations, optimize=True)
-    buf.seek(0)
-    return buf
+    frames[0].save(buf, 'GIF', save_all=True, append_images=frames[1:],
+                   loop=loop, duration=durations, optimize=True)
+    result = buf.getvalue()
+    return result if len(result) < len(raw_bytes) else raw_bytes
 
 FMT_EXT = {'JPEG':'jpg','JPG':'jpg','PNG':'png','WEBP':'webp','GIF':'gif','BMP':'bmp','TIFF':'tiff','ICO':'ico'}
 
@@ -131,10 +139,10 @@ def image_compress():
         of = fmt if fmt!='auto' else fmt_map.get(e, 'JPEG')
         # preserve animation for GIFs when output format is still GIF
         if of.upper() == 'GIF':
-            anim_buf = save_animated_gif(raw, q)
-            if anim_buf:
-                data = anim_buf.read(); ct += len(data)
-                results.append((Path(f.filename).stem + '.gif', data))
+            anim_data = compress_animated_gif(raw, q)
+            if anim_data is not None:
+                ct += len(anim_data)
+                results.append((Path(f.filename).stem + '.gif', anim_data))
                 continue
         try: img=ImageOps.exif_transpose(Image.open(io.BytesIO(raw)))
         except: continue
