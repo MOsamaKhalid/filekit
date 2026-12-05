@@ -477,17 +477,23 @@ def image_passport():
         img_rgba = img_rgba.crop((left, top, right, bottom))
     # else: no face found — use full subject bounding box as-is
 
-    # Scale to fill 96% of passport frame
+    # Scale to fill the full frame height; crop any horizontal overflow.
+    # This guarantees no empty strip at the bottom.
     iw, ih = img_rgba.size
-    scale = min(W * 0.96 / iw, H * 0.96 / ih)
+    scale = H / ih
     target_w = int(iw * scale)
-    target_h = int(ih * scale)
+    target_h = H
     img_resized = img_rgba.resize((target_w, target_h), Image.LANCZOS)
+
+    # Center-crop width if subject overflows the frame
+    if target_w > W:
+        crop_x = (target_w - W) // 2
+        img_resized = img_resized.crop((crop_x, 0, crop_x + W, target_h))
+        target_w = W
 
     canvas = Image.new('RGBA', (W, H), bg_rgb + (255,))
     x = (W - target_w) // 2
-    y = max(0, (H - target_h) // 2)
-    canvas.paste(img_resized, (x, y), img_resized)
+    canvas.paste(img_resized, (x, 0), img_resized)
 
     out = canvas.convert('RGB')
     buf = io.BytesIO()
