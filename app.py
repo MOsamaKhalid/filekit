@@ -412,7 +412,7 @@ def image_passport():
     }
     BG = {
         'white': (255, 255, 255),
-        'blue':  (168, 198, 225),
+        'blue':  (0, 173, 239),   # #00ADEF — standard passport blue
     }
 
     if size_choice == 'custom':
@@ -435,27 +435,30 @@ def image_passport():
     except Exception:
         return jsonify(error='Cannot open image'), 400
 
-    # AI background removal — replace original background with solid color
+    # AI background removal
     try:
         from rembg import remove as rembg_remove, new_session as rembg_session
         session = rembg_session('u2net')
         img_rgba = rembg_remove(img_orig.convert('RGBA'), session=session)
-    except Exception as e:
-        # Fallback: no background removal, just letterbox on solid color
+    except Exception:
         img_rgba = img_orig.convert('RGBA')
 
-    # Paste the subject onto a solid-color canvas at 300 DPI passport size
-    canvas = Image.new('RGBA', (W, H), bg_rgb + (255,))
+    # Crop to the tight bounding box of the subject so full-body shots scale up
+    alpha = img_rgba.split()[3]
+    bbox = alpha.getbbox()
+    if bbox:
+        img_rgba = img_rgba.crop(bbox)
+
+    # Scale subject to fill 95% of passport frame, preserving aspect ratio
     iw, ih = img_rgba.size
-    # Scale subject to fill 92% of frame height (or width if landscape)
-    target_h = int(H * 0.92)
-    target_w = int(iw * target_h / ih)
-    if target_w > int(W * 0.92):
-        target_w = int(W * 0.92)
-        target_h = int(ih * target_w / iw)
+    scale = min(W * 0.95 / iw, H * 0.95 / ih)
+    target_w = int(iw * scale)
+    target_h = int(ih * scale)
     img_resized = img_rgba.resize((target_w, target_h), Image.LANCZOS)
+
+    canvas = Image.new('RGBA', (W, H), bg_rgb + (255,))
     x = (W - target_w) // 2
-    y = max(0, int((H - target_h) * 0.35))  # slight upward bias for face
+    y = max(0, (H - target_h) // 2)
     canvas.paste(img_resized, (x, y), img_resized)
 
     out = canvas.convert('RGB')
