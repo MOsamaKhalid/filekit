@@ -50,8 +50,8 @@ def save_img(img, fmt, q=85):
         if img.mode not in ('RGB','RGBA','L'): img = img.convert('RGB')
         img.save(buf,'WEBP',quality=q,method=6)
     elif fmt == 'GIF':
-        if img.mode == 'RGBA': img = img.convert('P',palette=Image.ADAPTIVE)
-        img.save(buf,'GIF')
+        if img.mode == 'RGBA': img = img.convert('P', palette=Image.ADAPTIVE)
+        img.save(buf, 'GIF', optimize=True)
     elif fmt == 'BMP': img.save(buf,'BMP')
     elif fmt == 'TIFF': img.save(buf,'TIFF',compression='lzw')
     elif fmt == 'ICO':
@@ -59,6 +59,28 @@ def save_img(img, fmt, q=85):
         r.save(buf,'ICO',sizes=[(32,32),(64,64),(128,128)])
     else: img.save(buf,fmt)
     buf.seek(0); return buf
+
+def save_animated_gif(raw_bytes, q=85):
+    """Re-save an animated GIF preserving all frames."""
+    src = Image.open(io.BytesIO(raw_bytes))
+    frames = []
+    durations = []
+    try:
+        while True:
+            frame = src.copy().convert('RGBA')
+            frames.append(frame)
+            durations.append(src.info.get('duration', 100))
+            src.seek(src.tell() + 1)
+    except EOFError:
+        pass
+    if len(frames) <= 1:
+        return None  # not animated, fall through to normal path
+    buf = io.BytesIO()
+    p_frames = [f.convert('P', palette=Image.ADAPTIVE, dither=Image.Dither.NONE) for f in frames]
+    p_frames[0].save(buf, 'GIF', save_all=True, append_images=p_frames[1:],
+                     loop=src.info.get('loop', 0), duration=durations, optimize=True)
+    buf.seek(0)
+    return buf
 
 FMT_EXT = {'JPEG':'jpg','JPG':'jpg','PNG':'png','WEBP':'webp','GIF':'gif','BMP':'bmp','TIFF':'tiff','ICO':'ico'}
 
@@ -104,11 +126,18 @@ def image_compress():
     results=[]; ot=ct=0
     for f in files:
         raw=f.read(); ot+=len(raw)
-        try: img=ImageOps.exif_transpose(Image.open(io.BytesIO(raw)))
-        except: continue
         e=fext(f.filename)
         fmt_map = {'.jpg':'JPEG','.jpeg':'JPEG','.png':'PNG','.webp':'WEBP','.gif':'GIF','.bmp':'BMP','.tiff':'TIFF','.tif':'TIFF','.ico':'ICO'}
         of = fmt if fmt!='auto' else fmt_map.get(e, 'JPEG')
+        # preserve animation for GIFs when output format is still GIF
+        if of.upper() == 'GIF':
+            anim_buf = save_animated_gif(raw, q)
+            if anim_buf:
+                data = anim_buf.read(); ct += len(data)
+                results.append((Path(f.filename).stem + '.gif', data))
+                continue
+        try: img=ImageOps.exif_transpose(Image.open(io.BytesIO(raw)))
+        except: continue
         buf=save_img(img,of,q); data=buf.read(); ct+=len(data)
         results.append((Path(f.filename).stem+'.'+FMT_EXT.get(of.upper(),'jpg'), data))
     if not results: return jsonify(error='No valid images'),400
