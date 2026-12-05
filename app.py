@@ -394,6 +394,63 @@ def image_watermark():
         buf=save_img(img,of); results.append((f.filename,buf.read()))
     return send_one_or_zip(results,'watermarked.zip') if results else (jsonify(error='No valid images'),400)
 
+@app.route('/api/image/passport', methods=['POST'])
+def image_passport():
+    f = request.files.get('files')
+    if not f:
+        return jsonify(error='No file uploaded'), 400
+
+    bg_choice   = request.form.get('bg', 'white')
+    size_choice = request.form.get('size', 'intl')
+    fit_mode    = request.form.get('fit', 'fill')   # 'fill' = crop to fill, 'fit' = letterbox
+
+    # Dimensions in pixels at 300 dpi
+    SIZES = {
+        'intl': (413, 531),   # 35×45 mm  — international / EU / UK
+        'us':   (600, 600),   # 2×2 inch  — USA / Canada
+        'in':   (354, 472),   # 30×40 mm  — India
+    }
+    BG = {
+        'white': (255, 255, 255),
+        'blue':  (176, 204, 232),   # standard passport light-blue
+    }
+
+    W, H   = SIZES.get(size_choice, SIZES['intl'])
+    bg_rgb = BG.get(bg_choice, (255, 255, 255))
+
+    try:
+        img = ImageOps.exif_transpose(Image.open(io.BytesIO(f.read()))).convert('RGB')
+    except Exception:
+        return jsonify(error='Cannot open image'), 400
+
+    iw, ih = img.size
+
+    if fit_mode == 'fill':
+        # Scale to fill the frame, then center-crop any overflow
+        scale  = max(W / iw, H / ih)
+        nw, nh = int(iw * scale), int(ih * scale)
+        img    = img.resize((nw, nh), Image.LANCZOS)
+        # Crop: for portraits bias slightly upward (face is in upper half)
+        x  = (nw - W) // 2
+        y  = max(0, int((nh - H) * 0.35))   # 35% from top keeps face centered
+        img = img.crop((x, y, x + W, y + H))
+        canvas = img
+    else:
+        # Fit inside frame with margin, fill remainder with background color
+        margin = 0.06   # 6% margin each side
+        iW = int(W * (1 - 2 * margin))
+        iH = int(H * (1 - 2 * margin))
+        scale  = min(iW / iw, iH / ih)
+        nw, nh = int(iw * scale), int(ih * scale)
+        img    = img.resize((nw, nh), Image.LANCZOS)
+        canvas = Image.new('RGB', (W, H), bg_rgb)
+        canvas.paste(img, ((W - nw) // 2, (H - nh) // 2))
+
+    buf = io.BytesIO()
+    canvas.save(buf, 'JPEG', quality=95, dpi=(300, 300))
+    buf.seek(0)
+    return send_file(buf, download_name=Path(f.filename).stem + '_passport.jpg', as_attachment=True)
+
 # ── PDF TOOLS ──────────────────────────────────────────────────────────────────
 
 @app.route('/api/pdf/compress', methods=['POST'])

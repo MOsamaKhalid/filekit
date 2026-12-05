@@ -21,6 +21,7 @@ const I = {
   extract:  `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><polyline points="8 15 12 19 16 15"/><line x1="12" y1="10" x2="12" y2="19"/></svg>`,
   txt:      `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>`,
   file:     `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="13 2 13 9 20 9"/></svg>`,
+  passport: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="2" width="18" height="20" rx="2"/><circle cx="12" cy="10" r="3"/><path d="M7 20c0-2.8 2.2-5 5-5s5 2.2 5 5"/></svg>`,
 };
 
 // ── Tool definitions ──────────────────────────────────────────────────────────
@@ -109,6 +110,19 @@ const TOOLS = [
       {t:'range', id:'font_size',label:'Font size', min:8, max:200, val:48, sfx:'px'},
       {t:'color', id:'color',    label:'Color', val:'#ffffff'},
       {t:'range', id:'opacity',  label:'Opacity', min:1, max:100, val:50, sfx:'%'},
+    ]},
+  { id:'passport-photo',    cat:'image', color:'#0ea5e9', icon:I.passport, name:'Passport Size Photo',
+    desc:'Resize any photo to passport dimensions with white or blue background', accept:'image/*', multi:false,
+    endpoint:'/api/image/passport',
+    settings:[
+      {t:'note',   text:'📸 For best results: face the camera straight on, keep a neutral expression, eyes open & clearly visible, with a plain background.'},
+      {t:'select', id:'size', label:'Standard size', opts:[
+        {v:'intl', l:'35×45 mm — International / EU / UK'},
+        {v:'us',   l:'2×2 inch — USA / Canada'},
+        {v:'in',   l:'30×40 mm — India'},
+      ]},
+      {t:'radio',  id:'bg',  label:'Background', opts:[{v:'white',l:'White'},{v:'blue',l:'Blue'}], val:'white'},
+      {t:'radio',  id:'fit', label:'Fill mode',  opts:[{v:'fill',l:'Crop to fill (recommended)'},{v:'fit',l:'Fit with border'}], val:'fill'},
     ]},
 
   // ─ PDF ─
@@ -358,6 +372,11 @@ function makeSetting(s) {
     checkDepVisibility(div, s.dep);
   }
 
+  if (s.t === 'note') {
+    div.className = 'setting-row setting-full setting-note';
+    div.innerHTML = `<div class="note-box">${s.text}</div>`;
+    return div;
+  }
   if (s.t === 'range') {
     div.innerHTML = `
       <label for="s_${s.id}">${s.label} <span class="setting-val" id="sv_${s.id}">${s.val || 50}${s.sfx||''}</span></label>
