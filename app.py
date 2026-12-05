@@ -1,0 +1,562 @@
+from flask import Flask, render_template, request, send_file, jsonify
+from PIL import Image, ImageOps, ImageDraw, ImageFont
+import pymupdf as fitz
+import io, os, csv, json, zipfile, threading, webbrowser, socket
+import xml.etree.ElementTree as ET
+import openpyxl
+from pathlib import Path
+
+app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 300 * 1024 * 1024  # 300 MB
+
+IMG_EXTS = {'.jpg','.jpeg','.png','.webp','.gif','.bmp','.tiff','.tif','.ico'}
+
+# ── Helpers ────────────────────────────────────────────────────────────────────
+
+def fext(filename): return Path(filename).suffix.lower()
+
+def rbuf(f): return io.BytesIO(f.read())
+
+def hex_rgb(h, d=(0,0,0)):
+    try:
+        h = h.lstrip('#')
+        return tuple(int(h[i:i+2],16) for i in (0,2,4))
+    except: return d
+
+def get_font(size=36):
+    for p in [
+        "C:/Windows/Fonts/arial.ttf","C:/Windows/Fonts/calibri.ttf","C:/Windows/Fonts/verdana.ttf",
+        "/Library/Fonts/Arial.ttf","/System/Library/Fonts/Helvetica.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    ]:
+        if os.path.exists(p):
+            try: return ImageFont.truetype(p, size)
+            except: continue
+    try: return ImageFont.load_default(size=size)
+    except TypeError: return ImageFont.load_default()
+
+def save_img(img, fmt, q=85):
+    buf = io.BytesIO()
+    fmt = fmt.upper().replace('JPG','JPEG')
+    if fmt == 'JPEG':
+        if img.mode not in ('RGB','L'): img = img.convert('RGB')
+        img.save(buf,'JPEG',quality=q,optimize=True)
+    elif fmt == 'PNG':
+        img.save(buf,'PNG',optimize=True,compress_level=6)
+    elif fmt == 'WEBP':
+        if img.mode not in ('RGB','RGBA','L'): img = img.convert('RGB')
+        img.save(buf,'WEBP',quality=q,method=6)
+    elif fmt == 'GIF':
+        if img.mode == 'RGBA': img = img.convert('P',palette=Image.ADAPTIVE)
+        img.save(buf,'GIF')
+    elif fmt == 'BMP': img.save(buf,'BMP')
+    elif fmt == 'TIFF': img.save(buf,'TIFF',compression='lzw')
+    elif fmt == 'ICO':
+        r = img.convert('RGBA') if img.mode!='RGBA' else img
+        r.save(buf,'ICO',sizes=[(32,32),(64,64),(128,128)])
+    else: img.save(buf,fmt)
+    buf.seek(0); return buf
+
+FMT_EXT = {'JPEG':'jpg','JPG':'jpg','PNG':'png','WEBP':'webp','GIF':'gif','BMP':'bmp','TIFF':'tiff','ICO':'ico'}
+
+def parse_pages(s, total):
+    pages = set()
+    for p in s.split(','):
+        p = p.strip()
+        if '-' in p:
+            a,b = p.split('-',1)
+            try: pages.update(range(int(a)-1,int(b)))
+            except: pass
+        elif p.isdigit(): pages.add(int(p)-1)
+    return sorted(x for x in pages if 0 <= x < total)
+
+def make_zip(files):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as zf:
+        for name,data in files:
+            zf.writestr(name, data.read() if isinstance(data,io.BytesIO) else data)
+    buf.seek(0); return buf
+
+def send_one_or_zip(results, zip_name):
+    if len(results)==1:
+        name,data = results[0]
+        return send_file(io.BytesIO(data if isinstance(data,bytes) else data.read()),
+                         download_name=name, as_attachment=True)
+    return send_file(make_zip(results), download_name=zip_name, as_attachment=True)
+
+def open_img(f): return ImageOps.exif_transpose(Image.open(rbuf(f)))
+
+# ── Index ──────────────────────────────────────────────────────────────────────
+
+@app.route('/')
+def index(): return render_template('index.html')
+
+# ── IMAGE TOOLS ────────────────────────────────────────────────────────────────
+
+@app.route('/api/image/compress', methods=['POST'])
+def image_compress():
+    files = request.files.getlist('files')
+    q   = int(request.form.get('quality',80))
+    fmt = request.form.get('format','auto')
+    results=[]; ot=ct=0
+    for f in files:
+        raw=f.read(); ot+=len(raw)
+        try: img=ImageOps.exif_transpose(Image.open(io.BytesIO(raw)))
+        except: continue
+        e=fext(f.filename)
+        of = fmt if fmt!='auto' else ('JPEG' if e in('.jpg','.jpeg') else 'PNG' if e=='.png' else 'WEBP' if e=='.webp' else 'JPEG')
+        buf=save_img(img,of,q); data=buf.read(); ct+=len(data)
+        results.append((Path(f.filename).stem+'.'+FMT_EXT.get(of.upper(),'jpg'), data))
+    if not results: return jsonify(error='No valid images'),400
+    resp=send_one_or_zip(results,'compressed_images.zip')
+    resp.headers['X-Original-Size']=ot; resp.headers['X-Compressed-Size']=ct
+    return resp
+
+@app.route('/api/image/resize', methods=['POST'])
+def image_resize():
+    files=request.files.getlist('files')
+    mode=request.form.get('mode','dimensions')
+    w=request.form.get('width',''); h=request.form.get('height','')
+    pct=float(request.form.get('percent',50))
+    keep=request.form.get('keep_ratio','true')=='true'
+    results=[]
+    for f in files:
+        try: img=open_img(f)
+        except: continue
+        ow,oh=img.size
+        if mode=='percent':
+            p=pct/100; img=img.resize((max(1,int(ow*p)),max(1,int(oh*p))),Image.LANCZOS)
+        else:
+            nw=int(w) if w else 0; nh=int(h) if h else 0
+            if nw and nh:
+                if keep: img.thumbnail((nw,nh),Image.LANCZOS)
+                else: img=img.resize((nw,nh),Image.LANCZOS)
+            elif nw: img=img.resize((nw,max(1,int(oh*nw/ow))),Image.LANCZOS)
+            elif nh: img=img.resize((max(1,int(ow*nh/oh)),nh),Image.LANCZOS)
+        e=fext(f.filename); of='PNG' if e=='.png' else 'WEBP' if e=='.webp' else 'JPEG'
+        buf=save_img(img,of); results.append((f.filename,buf.read()))
+    return send_one_or_zip(results,'resized_images.zip') if results else (jsonify(error='No valid images'),400)
+
+@app.route('/api/image/crop', methods=['POST'])
+def image_crop():
+    files=request.files.getlist('files')
+    l=int(request.form.get('left',0)); t=int(request.form.get('top',0))
+    r=int(request.form.get('right',0)); b=int(request.form.get('bottom',0))
+    results=[]
+    for f in files:
+        try: img=open_img(f)
+        except: continue
+        iw,ih=img.size
+        box=(l,t,max(l+1,iw-r),max(t+1,ih-b)); img=img.crop(box)
+        e=fext(f.filename); of='PNG' if e=='.png' else 'JPEG'
+        buf=save_img(img,of); results.append((f.filename,buf.read()))
+    return send_one_or_zip(results,'cropped_images.zip') if results else (jsonify(error='No valid images'),400)
+
+@app.route('/api/image/rotate-flip', methods=['POST'])
+def image_rotate_flip():
+    files=request.files.getlist('files')
+    deg=int(request.form.get('rotate',0))
+    fh=request.form.get('flip_h','false')=='true'
+    fv=request.form.get('flip_v','false')=='true'
+    results=[]
+    for f in files:
+        try: img=open_img(f)
+        except: continue
+        if deg: img=img.rotate(-deg,expand=True)
+        if fh: img=ImageOps.mirror(img)
+        if fv: img=ImageOps.flip(img)
+        e=fext(f.filename); of='PNG' if e=='.png' else 'JPEG'
+        buf=save_img(img,of); results.append((f.filename,buf.read()))
+    return send_one_or_zip(results,'rotated_images.zip') if results else (jsonify(error='No valid images'),400)
+
+@app.route('/api/image/convert', methods=['POST'])
+def image_convert():
+    files=request.files.getlist('files')
+    fmt=request.form.get('format','PNG').upper().replace('JPG','JPEG')
+    q=int(request.form.get('quality',90))
+    ne=FMT_EXT.get(fmt,'png')
+    results=[]
+    for f in files:
+        try: img=open_img(f)
+        except: continue
+        buf=save_img(img,fmt,q); results.append((Path(f.filename).stem+'.'+ne,buf.read()))
+    return send_one_or_zip(results,'converted_images.zip') if results else (jsonify(error='No valid images'),400)
+
+@app.route('/api/image/grayscale', methods=['POST'])
+def image_grayscale():
+    files=request.files.getlist('files'); results=[]
+    for f in files:
+        try: img=open_img(f)
+        except: continue
+        img=ImageOps.grayscale(img)
+        e=fext(f.filename); of='PNG' if e=='.png' else 'JPEG'
+        buf=save_img(img,of); results.append((f.filename,buf.read()))
+    return send_one_or_zip(results,'grayscale_images.zip') if results else (jsonify(error='No valid images'),400)
+
+@app.route('/api/image/border', methods=['POST'])
+def image_border():
+    files=request.files.getlist('files')
+    sz=int(request.form.get('size',20))
+    rgb=hex_rgb(request.form.get('color','#ffffff'),(255,255,255))
+    results=[]
+    for f in files:
+        try: img=open_img(f)
+        except: continue
+        img=ImageOps.expand(img,border=sz,fill=rgb)
+        e=fext(f.filename); of='PNG' if e=='.png' else 'JPEG'
+        buf=save_img(img,of); results.append((f.filename,buf.read()))
+    return send_one_or_zip(results,'bordered_images.zip') if results else (jsonify(error='No valid images'),400)
+
+@app.route('/api/image/add-text', methods=['POST'])
+def image_add_text():
+    files=request.files.getlist('files')
+    text=request.form.get('text','Sample Text')
+    pos=request.form.get('position','center')
+    fs=int(request.form.get('font_size',48))
+    rgb=hex_rgb(request.form.get('color','#ffffff'),(255,255,255))
+    op=int(request.form.get('opacity',100))
+    results=[]
+    for f in files:
+        try: img=open_img(f).convert('RGBA')
+        except: continue
+        ov=Image.new('RGBA',img.size,(0,0,0,0))
+        draw=ImageDraw.Draw(ov); font=get_font(fs)
+        try: bb=draw.textbbox((0,0),text,font=font); tw,th=bb[2]-bb[0],bb[3]-bb[1]
+        except: tw,th=fs*len(text)//2,fs
+        iw,ih=img.size; pad=20
+        pts={'center':((iw-tw)//2,(ih-th)//2),'top-left':(pad,pad),
+             'top-right':(iw-tw-pad,pad),'bottom-left':(pad,ih-th-pad),
+             'bottom-center':((iw-tw)//2,ih-th-pad),'bottom-right':(iw-tw-pad,ih-th-pad)}
+        x,y=pts.get(pos,((iw-tw)//2,(ih-th)//2))
+        draw.text((x,y),text,font=font,fill=(*rgb,int(op/100*255)))
+        img=Image.alpha_composite(img,ov).convert('RGB')
+        e=fext(f.filename); of='PNG' if e=='.png' else 'JPEG'
+        buf=save_img(img,of); results.append((f.filename,buf.read()))
+    return send_one_or_zip(results,'text_images.zip') if results else (jsonify(error='No valid images'),400)
+
+@app.route('/api/image/combine', methods=['POST'])
+def image_combine():
+    files=request.files.getlist('files')
+    direction=request.form.get('direction','horizontal')
+    bg=hex_rgb(request.form.get('bg','#ffffff'),(255,255,255))
+    images=[]
+    for f in files:
+        try: images.append(open_img(f).convert('RGBA'))
+        except: continue
+    if not images: return jsonify(error='No valid images'),400
+    import math
+    if direction=='horizontal':
+        h=max(i.height for i in images)
+        imgs=[i.resize((max(1,int(i.width*h/i.height)),h),Image.LANCZOS) for i in images]
+        canvas=Image.new('RGBA',(sum(i.width for i in imgs),h),(*bg,255))
+        x=0
+        for im in imgs: canvas.paste(im,(x,0),im); x+=im.width
+    elif direction=='vertical':
+        w=max(i.width for i in images)
+        imgs=[i.resize((w,max(1,int(i.height*w/i.width))),Image.LANCZOS) for i in images]
+        canvas=Image.new('RGBA',(w,sum(i.height for i in imgs)),(*bg,255))
+        y=0
+        for im in imgs: canvas.paste(im,(0,y),im); y+=im.height
+    else:
+        cols=math.ceil(math.sqrt(len(images))); rows=math.ceil(len(images)/cols)
+        cw=max(i.width for i in images); ch=max(i.height for i in images)
+        canvas=Image.new('RGBA',(cols*cw,rows*ch),(*bg,255))
+        for idx,im in enumerate(images):
+            r,c=divmod(idx,cols); canvas.paste(im,(c*cw,r*ch),im)
+    buf=save_img(canvas.convert('RGB'),'PNG')
+    return send_file(buf,download_name='combined.png',as_attachment=True)
+
+@app.route('/api/image/split', methods=['POST'])
+def image_split():
+    f=request.files.get('file')
+    cols=max(1,int(request.form.get('cols',2))); rows=max(1,int(request.form.get('rows',2)))
+    try: img=open_img(f)
+    except: return jsonify(error='Invalid image'),400
+    iw,ih=img.size; cw,ch=iw//cols,ih//rows
+    base=Path(f.filename).stem; pieces=[]
+    for r in range(rows):
+        for c in range(cols):
+            box=(c*cw,r*ch,(c+1)*cw if c<cols-1 else iw,(r+1)*ch if r<rows-1 else ih)
+            piece=img.crop(box); buf=save_img(piece,'PNG')
+            pieces.append((f'{base}_r{r+1}_c{c+1}.png',buf.read()))
+    return send_file(make_zip(pieces),download_name=f'{base}_split.zip',as_attachment=True)
+
+@app.route('/api/image/watermark', methods=['POST'])
+def image_watermark():
+    files=request.files.getlist('files')
+    text=request.form.get('text','WATERMARK')
+    rgb=hex_rgb(request.form.get('color','#ffffff'),(255,255,255))
+    op=int(request.form.get('opacity',50))
+    fs=int(request.form.get('font_size',48))
+    alpha=int(op/100*255); results=[]
+    for f in files:
+        try: img=open_img(f).convert('RGBA')
+        except: continue
+        iw,ih=img.size
+        ov=Image.new('RGBA',(iw,ih),(0,0,0,0)); draw=ImageDraw.Draw(ov)
+        font=get_font(fs)
+        try: bb=draw.textbbox((0,0),text,font=font); tw,th=bb[2]-bb[0],bb[3]-bb[1]
+        except: tw,th=fs*len(text)//2,fs
+        step_x=tw+80; step_y=th+80
+        for y in range(-th,ih+th,step_y):
+            for x in range(-tw,iw+tw,step_x):
+                draw.text((x,y),text,font=font,fill=(*rgb,alpha))
+        ov=ov.rotate(-30); img=Image.alpha_composite(img,ov).convert('RGB')
+        e=fext(f.filename); of='PNG' if e=='.png' else 'JPEG'
+        buf=save_img(img,of); results.append((f.filename,buf.read()))
+    return send_one_or_zip(results,'watermarked.zip') if results else (jsonify(error='No valid images'),400)
+
+# ── PDF TOOLS ──────────────────────────────────────────────────────────────────
+
+@app.route('/api/pdf/compress', methods=['POST'])
+def pdf_compress():
+    f=request.files.get('file')
+    if not f: return jsonify(error='No file'),400
+    raw=f.read(); orig=len(raw)
+    doc=fitz.open(stream=raw,filetype='pdf')
+    buf=io.BytesIO()
+    doc.save(buf,garbage=4,deflate=True,clean=True,deflate_images=True,deflate_fonts=True)
+    doc.close(); buf.seek(0); data=buf.read()
+    resp=send_file(io.BytesIO(data),download_name=f.filename,as_attachment=True)
+    resp.headers['X-Original-Size']=orig; resp.headers['X-Compressed-Size']=len(data)
+    return resp
+
+@app.route('/api/pdf/merge', methods=['POST'])
+def pdf_merge():
+    files=request.files.getlist('files'); merged=fitz.open()
+    for f in files:
+        if fext(f.filename)!='.pdf': continue
+        doc=fitz.open(stream=f.read(),filetype='pdf')
+        merged.insert_pdf(doc); doc.close()
+    if not merged.page_count: return jsonify(error='No valid PDFs'),400
+    buf=io.BytesIO(); merged.save(buf,garbage=4,deflate=True); merged.close()
+    buf.seek(0); return send_file(buf,download_name='merged.pdf',as_attachment=True)
+
+@app.route('/api/pdf/split', methods=['POST'])
+def pdf_split():
+    f=request.files.get('file')
+    mode=request.form.get('mode','single')
+    pr=request.form.get('range','')
+    every=int(request.form.get('every',1))
+    doc=fitz.open(stream=f.read(),filetype='pdf')
+    n=doc.page_count; base=Path(f.filename).stem; outputs=[]
+    if mode=='single':
+        for i in range(n):
+            out=fitz.open(); out.insert_pdf(doc,from_page=i,to_page=i)
+            buf=io.BytesIO(); out.save(buf); out.close(); buf.seek(0)
+            outputs.append((f'{base}_p{i+1}.pdf',buf.read()))
+    elif mode=='range':
+        pages=parse_pages(pr,n)
+        if pages:
+            out=fitz.open()
+            for p in pages: out.insert_pdf(doc,from_page=p,to_page=p)
+            buf=io.BytesIO(); out.save(buf); out.close(); buf.seek(0)
+            outputs.append((f'{base}_selection.pdf',buf.read()))
+    else:
+        for start in range(0,n,every):
+            end=min(start+every-1,n-1)
+            out=fitz.open(); out.insert_pdf(doc,from_page=start,to_page=end)
+            buf=io.BytesIO(); out.save(buf); out.close(); buf.seek(0)
+            outputs.append((f'{base}_{start+1}-{end+1}.pdf',buf.read()))
+    doc.close()
+    if not outputs: return jsonify(error='Nothing to split'),400
+    return send_file(make_zip(outputs),download_name=f'{base}_split.zip',as_attachment=True)
+
+@app.route('/api/pdf/to-images', methods=['POST'])
+def pdf_to_images():
+    f=request.files.get('file')
+    dpi=int(request.form.get('dpi',150)); fmt=request.form.get('format','JPG').upper()
+    doc=fitz.open(stream=f.read(),filetype='pdf')
+    zoom=dpi/72; mat=fitz.Matrix(zoom,zoom)
+    base=Path(f.filename).stem; outputs=[]
+    for i,page in enumerate(doc):
+        pix=page.get_pixmap(matrix=mat,alpha=False)
+        if fmt=='PNG': data=pix.tobytes('png'); name=f'{base}_p{i+1}.png'
+        else: data=pix.tobytes('jpeg',jpg_quality=90); name=f'{base}_p{i+1}.jpg'
+        outputs.append((name,data))
+    doc.close()
+    return send_file(make_zip(outputs),download_name=f'{base}_images.zip',as_attachment=True)
+
+@app.route('/api/pdf/from-images', methods=['POST'])
+def pdf_from_images():
+    files=request.files.getlist('files')
+    ps=request.form.get('page_size','A4')
+    sizes={'A4':(595,842),'Letter':(612,792),'A3':(842,1191),'A5':(420,595)}
+    doc=fitz.open()
+    for f in files:
+        if fext(f.filename) not in IMG_EXTS: continue
+        try: img=open_img(f)
+        except: continue
+        iw,ih=img.size
+        if ps=='Original': pw,ph=iw*72/96,ih*72/96
+        else:
+            pw,ph=sizes.get(ps,(595,842))
+            if iw>ih and pw<ph: pw,ph=ph,pw
+        page=doc.new_page(width=pw,height=ph)
+        buf=io.BytesIO()
+        img.save(buf,'JPEG' if fext(f.filename) in('.jpg','.jpeg') else 'PNG',quality=95)
+        buf.seek(0); page.insert_image(fitz.Rect(0,0,pw,ph),stream=buf.read())
+    if not doc.page_count: return jsonify(error='No valid images'),400
+    buf=io.BytesIO(); doc.save(buf); doc.close(); buf.seek(0)
+    return send_file(buf,download_name='images.pdf',as_attachment=True)
+
+@app.route('/api/pdf/rotate', methods=['POST'])
+def pdf_rotate():
+    f=request.files.get('file')
+    angle=int(request.form.get('angle',90))
+    pages_str=request.form.get('pages','all').strip().lower()
+    doc=fitz.open(stream=f.read(),filetype='pdf'); n=doc.page_count
+    if pages_str=='all': targets=list(range(n))
+    elif pages_str=='odd': targets=list(range(0,n,2))
+    elif pages_str=='even': targets=list(range(1,n,2))
+    else: targets=parse_pages(pages_str,n)
+    for i in targets: doc[i].set_rotation((doc[i].rotation+angle)%360)
+    buf=io.BytesIO(); doc.save(buf,garbage=3,deflate=True); doc.close(); buf.seek(0)
+    return send_file(buf,download_name=f.filename,as_attachment=True)
+
+@app.route('/api/pdf/delete-pages', methods=['POST'])
+def pdf_delete_pages():
+    f=request.files.get('file')
+    pages_str=request.form.get('pages','')
+    doc=fitz.open(stream=f.read(),filetype='pdf')
+    targets=parse_pages(pages_str,doc.page_count)
+    for i in reversed(targets): doc.delete_page(i)
+    if doc.page_count==0: return jsonify(error='Cannot delete all pages'),400
+    buf=io.BytesIO(); doc.save(buf,garbage=4,deflate=True); doc.close(); buf.seek(0)
+    return send_file(buf,download_name=f.filename,as_attachment=True)
+
+@app.route('/api/pdf/extract-images', methods=['POST'])
+def pdf_extract_images():
+    f=request.files.get('file'); fmt=request.form.get('format','JPG').upper()
+    doc=fitz.open(stream=f.read(),filetype='pdf')
+    base=Path(f.filename).stem; outputs=[]; seen=set(); idx=0
+    for page in doc:
+        for img_info in page.get_images(full=True):
+            xref=img_info[0]
+            if xref in seen: continue
+            seen.add(xref)
+            try:
+                bi=doc.extract_image(xref); data=bi['image']; ext_=bi['ext']
+                if fmt=='PNG' and ext_!='png':
+                    img=Image.open(io.BytesIO(data)); buf=save_img(img,'PNG'); data=buf.read(); ext_='png'
+                elif fmt=='JPG' and ext_ not in('jpg','jpeg'):
+                    img=Image.open(io.BytesIO(data)); buf=save_img(img,'JPEG'); data=buf.read(); ext_='jpg'
+                outputs.append((f'{base}_img{idx+1}.{ext_}',data)); idx+=1
+            except: continue
+    doc.close()
+    if not outputs: return jsonify(error='No images found in PDF'),400
+    return send_file(make_zip(outputs),download_name=f'{base}_images.zip',as_attachment=True)
+
+@app.route('/api/pdf/to-text', methods=['POST'])
+def pdf_to_text():
+    f=request.files.get('file')
+    doc=fitz.open(stream=f.read(),filetype='pdf')
+    n=doc.page_count; text=''
+    for i,page in enumerate(doc):
+        text+=f'--- Page {i+1} ---\n{page.get_text()}\n\n'
+    doc.close()
+    return jsonify(text=text,pages=n)
+
+@app.route('/api/pdf/watermark', methods=['POST'])
+def pdf_watermark():
+    f=request.files.get('file')
+    text=request.form.get('text','CONFIDENTIAL')
+    rgb=tuple(c/255 for c in hex_rgb(request.form.get('color','#808080'),(128,128,128)))
+    fs=int(request.form.get('font_size',48))
+    doc=fitz.open(stream=f.read(),filetype='pdf')
+    for page in doc:
+        pw,ph=page.rect.width,page.rect.height
+        cx=pw*0.15; cy=ph*0.5
+        page.insert_text(fitz.Point(cx,cy),text,fontsize=fs,color=rgb,rotate=45)
+    buf=io.BytesIO(); doc.save(buf,garbage=3,deflate=True); doc.close(); buf.seek(0)
+    return send_file(buf,download_name=f.filename,as_attachment=True)
+
+# ── FILE CONVERSION ────────────────────────────────────────────────────────────
+
+@app.route('/api/file/csv-to-json', methods=['POST'])
+def csv_to_json():
+    f=request.files.get('file')
+    content=f.read().decode('utf-8-sig')
+    rows=list(csv.DictReader(io.StringIO(content)))
+    out=json.dumps(rows,indent=2,ensure_ascii=False)
+    return send_file(io.BytesIO(out.encode()),download_name=Path(f.filename).stem+'.json',as_attachment=True)
+
+@app.route('/api/file/json-to-csv', methods=['POST'])
+def json_to_csv():
+    f=request.files.get('file')
+    data=json.loads(f.read().decode('utf-8'))
+    if not isinstance(data,list) or not data: return jsonify(error='JSON must be an array of objects'),400
+    buf=io.StringIO(); w=csv.DictWriter(buf,fieldnames=data[0].keys()); w.writeheader(); w.writerows(data)
+    return send_file(io.BytesIO(buf.getvalue().encode()),download_name=Path(f.filename).stem+'.csv',as_attachment=True)
+
+@app.route('/api/file/csv-to-excel', methods=['POST'])
+def csv_to_excel():
+    f=request.files.get('file')
+    content=f.read().decode('utf-8-sig')
+    wb=openpyxl.Workbook(); ws=wb.active
+    for row in csv.reader(io.StringIO(content)): ws.append(row)
+    buf=io.BytesIO(); wb.save(buf); buf.seek(0)
+    return send_file(buf,download_name=Path(f.filename).stem+'.xlsx',as_attachment=True)
+
+@app.route('/api/file/excel-to-csv', methods=['POST'])
+def excel_to_csv():
+    f=request.files.get('file')
+    wb=openpyxl.load_workbook(rbuf(f),data_only=True); ws=wb.active
+    buf=io.StringIO(); w=csv.writer(buf)
+    for row in ws.iter_rows(values_only=True): w.writerow(['' if v is None else v for v in row])
+    return send_file(io.BytesIO(buf.getvalue().encode()),download_name=Path(f.filename).stem+'.csv',as_attachment=True)
+
+def _d2x(parent,data):
+    if isinstance(data,dict):
+        for k,v in data.items():
+            c=ET.SubElement(parent,str(k).replace(' ','_')); _d2x(c,v)
+    elif isinstance(data,list):
+        for item in data: c=ET.SubElement(parent,'item'); _d2x(c,item)
+    else: parent.text=str(data) if data is not None else ''
+
+@app.route('/api/file/json-to-xml', methods=['POST'])
+def json_to_xml():
+    f=request.files.get('file'); root_name=request.form.get('root','root')
+    data=json.loads(f.read().decode('utf-8'))
+    root=ET.Element(root_name); _d2x(root,data)
+    try: ET.indent(root,space='  ')
+    except AttributeError: pass
+    buf=io.BytesIO(); ET.ElementTree(root).write(buf,encoding='utf-8',xml_declaration=True); buf.seek(0)
+    return send_file(buf,download_name=Path(f.filename).stem+'.xml',as_attachment=True)
+
+def _x2d(elem):
+    result={}
+    for child in elem:
+        val=_x2d(child) if len(child) else (child.text or '')
+        tag=child.tag
+        if tag in result:
+            if not isinstance(result[tag],list): result[tag]=[result[tag]]
+            result[tag].append(val)
+        else: result[tag]=val
+    return result or (elem.text or '')
+
+@app.route('/api/file/xml-to-json', methods=['POST'])
+def xml_to_json():
+    f=request.files.get('file')
+    tree=ET.parse(io.BytesIO(f.read())); root=tree.getroot()
+    data={root.tag:_x2d(root)}; out=json.dumps(data,indent=2,ensure_ascii=False)
+    return send_file(io.BytesIO(out.encode()),download_name=Path(f.filename).stem+'.json',as_attachment=True)
+
+# ── Errors + Main ──────────────────────────────────────────────────────────────
+
+@app.errorhandler(413)
+def too_large(e): return jsonify(error='File too large. Max 300 MB.'),413
+
+if __name__=='__main__':
+    def find_port(start=5000):
+        for p in range(start,start+100):
+            with socket.socket() as s:
+                try: s.bind(('127.0.0.1',p)); return p
+                except: continue
+        return start
+    port=find_port(); url=f'http://localhost:{port}'
+    print(f'\n  FileKit  →  {url}\n  Ctrl+C to quit\n')
+    threading.Timer(1.2,lambda:webbrowser.open(url)).start()
+    app.run(host='127.0.0.1',port=port,debug=False,threaded=True)
